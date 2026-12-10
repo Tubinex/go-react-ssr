@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -37,6 +39,10 @@ type Config struct {
 
 	// Directory to serve static files from. (optional)
 	StaticDir string
+
+	// FS, when set, is where BundlePath, TemplatePath, StaticDir and ExtraShims are resolved, for example
+	// an embed.FS. Paths are then slash-separated and relative to it. Nil uses the operating system's filesystem.
+	FS fs.FS
 
 	// List of filesystem paths to JavaScript files evaluated
 	// after the built-in shims but before the SSR bundle.
@@ -76,7 +82,7 @@ type Handler struct {
 }
 
 func NewHandler(cfg Config) (*Handler, error) {
-	tmplBytes, err := os.ReadFile(cfg.TemplatePath)
+	tmplBytes, err := readFile(cfg.FS, cfg.TemplatePath)
 	if err != nil {
 		return nil, fmt.Errorf("go-react-ssr: failed to read template: %w", err)
 	}
@@ -87,6 +93,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		MaxOutputBytes:   cfg.MaxOutputBytes,
 		ExtraShims:       cfg.ExtraShims,
 		ContextPerRender: cfg.ContextPerRender,
+		FS:               cfg.FS,
 	})
 	if err != nil {
 		return nil, err
@@ -105,7 +112,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 }
 
 func NewHandlerWithPool(pool *Pool, cfg Config) (*Handler, error) {
-	tmplBytes, err := os.ReadFile(cfg.TemplatePath)
+	tmplBytes, err := readFile(cfg.FS, cfg.TemplatePath)
 	if err != nil {
 		return nil, fmt.Errorf("go-react-ssr: failed to read template: %w", err)
 	}
@@ -281,6 +288,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) serveStaticIfExists(w http.ResponseWriter, r *http.Request) bool {
+	if h.cfg.FS != nil {
+		return h.serveStaticFromFS(w, r)
+	}
 	clean := filepath.Clean(r.URL.Path)
 	root := filepath.Clean(h.cfg.StaticDir)
 	candidate := filepath.Join(root, clean)
@@ -293,6 +303,23 @@ func (h *Handler) serveStaticIfExists(w http.ResponseWriter, r *http.Request) bo
 		return false
 	}
 	http.ServeFile(w, r, candidate)
+	return true
+}
+
+func (h *Handler) serveStaticFromFS(w http.ResponseWriter, r *http.Request) bool {
+	name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if name == "" {
+		return false
+	}
+	name = path.Join(h.cfg.StaticDir, name)
+	if !fs.ValidPath(name) {
+		return false
+	}
+	info, err := fs.Stat(h.cfg.FS, name)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	http.ServeFileFS(w, r, h.cfg.FS, name)
 	return true
 }
 

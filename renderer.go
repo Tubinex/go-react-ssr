@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"strings"
@@ -18,12 +19,13 @@ import (
 var shimFS embed.FS
 
 type RendererOptions struct {
-	Timeout      time.Duration
-	BundleGlobal string
-	Logger func(format string, args ...any)
-	MaxOutputBytes int
-	ExtraShims []string
+	Timeout          time.Duration
+	BundleGlobal     string
+	Logger           func(format string, args ...any)
+	MaxOutputBytes   int
+	ExtraShims       []string
 	ContextPerRender bool
+	FS               fs.FS
 }
 
 type RenderResult struct {
@@ -41,7 +43,7 @@ type compiledScript struct {
 type Renderer struct {
 	iso  *v8.Isolate
 	logf func(string, ...any)
-	ctx *v8.Context
+	ctx  *v8.Context
 
 	consoleTmpl *v8.ObjectTemplate
 	scripts     []compiledScript
@@ -49,8 +51,8 @@ type Renderer struct {
 	timeout          time.Duration
 	maxOutputBytes   int
 	contextPerRender bool
-	poisoned  bool
-	closeOnce sync.Once
+	poisoned         bool
+	closeOnce        sync.Once
 }
 
 func (r *Renderer) IsPoisoned() bool { return r.poisoned }
@@ -326,7 +328,7 @@ func runAllScripts(ctx *v8.Context, bundlePath string, opts RendererOptions) err
 	}
 
 	for _, shimPath := range opts.ExtraShims {
-		shimSrc, err := os.ReadFile(shimPath)
+		shimSrc, err := readFile(opts.FS, shimPath)
 		if err != nil {
 			return fmt.Errorf("go-react-ssr: failed to read extra shim %s: %w", shimPath, err)
 		}
@@ -335,7 +337,7 @@ func runAllScripts(ctx *v8.Context, bundlePath string, opts RendererOptions) err
 		}
 	}
 
-	src, err := os.ReadFile(bundlePath)
+	src, err := readFile(opts.FS, bundlePath)
 	if err != nil {
 		return fmt.Errorf("go-react-ssr: failed to read SSR bundle: %w", err)
 	}
@@ -375,7 +377,7 @@ func compileAllScripts(iso *v8.Isolate, bundlePath string, opts RendererOptions)
 	}
 
 	for _, shimPath := range opts.ExtraShims {
-		shimSrc, err := os.ReadFile(shimPath)
+		shimSrc, err := readFile(opts.FS, shimPath)
 		if err != nil {
 			return nil, fmt.Errorf("go-react-ssr: failed to read extra shim %s: %w", shimPath, err)
 		}
@@ -386,7 +388,7 @@ func compileAllScripts(iso *v8.Isolate, bundlePath string, opts RendererOptions)
 		}
 	}
 
-	src, err := os.ReadFile(bundlePath)
+	src, err := readFile(opts.FS, bundlePath)
 	if err != nil {
 		return nil, fmt.Errorf("go-react-ssr: failed to read SSR bundle: %w", err)
 	}
@@ -492,4 +494,11 @@ func parseRenderResult(raw string) (RenderResult, bool) {
 		return RenderResult{HTML: raw}, true
 	}
 	return RenderResult{HTML: raw}, false
+}
+
+func readFile(fsys fs.FS, name string) ([]byte, error) {
+	if fsys == nil {
+		return os.ReadFile(name)
+	}
+	return fs.ReadFile(fsys, name)
 }

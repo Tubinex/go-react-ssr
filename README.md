@@ -27,6 +27,24 @@ http.Handle("/", handler)
 http.ListenAndServe(":8080", nil)
 ```
 
+### Embedded files
+
+Set `FS` to read the bundle, the template, static files and extra shims from any `fs.FS`, for example an `embed.FS`. Paths are then slash-separated and relative to it:
+
+```go
+//go:embed all:dist
+var dist embed.FS
+
+handler, err := ssr.NewHandler(ssr.Config{
+    FS:           dist,
+    BundlePath:   "dist/server/server.js",
+    TemplatePath: "dist/client/index.html",
+    StaticDir:    "dist/client",
+})
+```
+
+`RendererOptions` has the same field for renderers and pools created directly. Without `FS`, everything is read from the operating system's filesystem as before.
+
 ---
 
 ## Bundle requirements
