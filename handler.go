@@ -12,7 +12,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -72,9 +71,8 @@ type Config struct {
 }
 
 type Handler struct {
-	renderer       *Renderer
-	mu             sync.Mutex
 	pool           *Pool
+	ownsPool       bool
 	cfg            Config
 	logf           func(string, ...any)
 	tmpl           string
@@ -82,11 +80,7 @@ type Handler struct {
 }
 
 func NewHandler(cfg Config) (*Handler, error) {
-	tmplBytes, err := readFile(cfg.FS, cfg.TemplatePath)
-	if err != nil {
-		return nil, fmt.Errorf("go-react-ssr: failed to read template: %w", err)
-	}
-	r, err := NewRenderer(cfg.BundlePath, RendererOptions{
+	pool, err := NewPoolWithOptions(1, cfg.BundlePath, RendererOptions{
 		Timeout:          cfg.RenderTimeout,
 		BundleGlobal:     cfg.BundleGlobal,
 		Logger:           cfg.Logger,
@@ -98,17 +92,13 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	logf := cfg.Logger
-	if logf == nil {
-		logf = log.Printf
+	h, err := NewHandlerWithPool(pool, cfg)
+	if err != nil {
+		pool.Close()
+		return nil, err
 	}
-	return &Handler{
-		renderer:       r,
-		cfg:            cfg,
-		logf:           logf,
-		tmpl:           string(tmplBytes),
-		blockedHeaders: buildBlockedHeaderSet(cfg.BlockedResponseHeaders),
-	}, nil
+	h.ownsPool = true
+	return h, nil
 }
 
 func NewHandlerWithPool(pool *Pool, cfg Config) (*Handler, error) {
@@ -141,29 +131,22 @@ func buildBlockedHeaderSet(headers []string) map[string]bool {
 }
 
 func (h *Handler) Close() {
-	if h.renderer != nil {
-		h.renderer.Close()
+	if h.ownsPool {
+		h.pool.Close()
 	}
 }
 
-func (h *Handler) withRenderer(_ http.ResponseWriter, r *http.Request, fn func(*Renderer) error) error {
-	if h.pool != nil {
-		url := r.URL.RequestURI()
-		t0 := time.Now()
-		rnd, err := h.pool.AcquireCtx(r.Context())
-		if err != nil {
-			return err
-		}
-		waited := time.Since(t0)
-		if waited > 0 && h.cfg.OnPoolWait != nil {
-			h.cfg.OnPoolWait(url, waited)
-		}
-		defer h.pool.Release(rnd)
-		return fn(rnd)
+func (h *Handler) withRenderer(r *http.Request, fn func(*Renderer) error) error {
+	t0 := time.Now()
+	rnd, err := h.pool.AcquireCtx(r.Context())
+	if err != nil {
+		return err
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return fn(h.renderer)
+	defer h.pool.Release(rnd)
+	if waited := time.Since(t0); waited > 0 && h.cfg.OnPoolWait != nil {
+		h.cfg.OnPoolWait(r.URL.RequestURI(), waited)
+	}
+	return fn(rnd)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -195,7 +178,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	)
 
 	renderStart := time.Now()
-	pipelineErr := h.withRenderer(w, r, func(rnd *Renderer) error {
+	pipelineErr := h.withRenderer(r, func(rnd *Renderer) error {
 		var specs []Spec
 		if h.cfg.Registry != nil {
 			raw, err := rnd.Discover(r.Context(), url)

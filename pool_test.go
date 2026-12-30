@@ -78,20 +78,23 @@ func TestPoolReleaseNil(t *testing.T) {
 }
 
 func TestPoolReleasePoisoned(t *testing.T) {
-	var replenishCalled bool
+	failed := make(chan struct{}, 10)
 	p := &Pool{
-		ch:   make(chan *Renderer, 1),
-		size: 1,
-		onReplenishFail: func(_ error) { replenishCalled = true },
+		ch:              make(chan *Renderer, 1),
+		size:            1,
+		onReplenishFail: func(error) { failed <- struct{}{} },
 	}
-	p.ch <- fakeRenderer()
+	defer p.Close()
 
 	poisoned := &Renderer{poisoned: true}
 	p.Release(poisoned)
 
-	time.Sleep(50 * time.Millisecond)
-	if !replenishCalled {
-		t.Error("onReplenishFail not called after releasing poisoned renderer")
+	for range 2 {
+		select {
+		case <-failed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("pool did not keep trying to replace the poisoned renderer")
+		}
 	}
 }
 
@@ -115,7 +118,7 @@ func TestPoolWith(t *testing.T) {
 
 func TestPoolWithCtxCancelled(t *testing.T) {
 	p := testPool(1)
-	p.Acquire() 
+	p.Acquire()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()

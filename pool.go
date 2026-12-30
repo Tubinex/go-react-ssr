@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+const (
+	replenishDelay    = 100 * time.Millisecond
+	maxReplenishDelay = 10 * time.Second
+)
+
 type Pool struct {
 	ch              chan *Renderer
 	bundlePath      string
@@ -74,52 +79,47 @@ func (p *Pool) Release(r *Renderer) {
 	if r == nil {
 		return
 	}
-	if r.IsPoisoned() {
+	if r.IsPoisoned() || r.isBloated() {
 		r.Close()
 		go p.replenish()
 		return
 	}
-	defer func() {
-		if rc := recover(); rc != nil {
-			r.Close()
-		}
-	}()
+	p.put(r)
+}
+
+func (p *Pool) put(r *Renderer) {
 	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
+	defer p.mu.Unlock()
+	if p.closed {
 		r.Close()
 		return
 	}
-	p.ch <- r
+	select {
+	case p.ch <- r:
+	default:
+	}
+}
+
+func (p *Pool) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
 }
 
 func (p *Pool) replenish() {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return
-	}
-	p.mu.Unlock()
-
-	r, err := NewRenderer(p.bundlePath, p.opts)
-	if err != nil {
+	for delay := replenishDelay; !p.isClosed(); delay = min(2*delay, maxReplenishDelay) {
+		r, err := NewRenderer(p.bundlePath, p.opts)
+		if err == nil {
+			p.put(r)
+			return
+		}
 		if p.onReplenishFail != nil {
 			p.onReplenishFail(err)
 		} else {
 			log.Printf("go-react-ssr: pool replenishment failed: %v", err)
 		}
-		return
+		time.Sleep(delay)
 	}
-
-	p.mu.Lock()
-	closed := p.closed
-	p.mu.Unlock()
-	if closed {
-		r.Close()
-		return
-	}
-	p.ch <- r
 }
 
 func (p *Pool) With(fn func(*Renderer) error) error {

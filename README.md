@@ -85,7 +85,7 @@ Returns a JSON array of resource specs that the handler should load before rende
 
 ### `reset()` (optional)
 
-Called before each render (if context-reuse is enabled) to clean up module-level state, store singletons, in-memory caches, etc. See [Context modes](#context-modes)
+Called before each `render()` and `discover()` (if context-reuse is enabled) to clean up module-level state, store singletons, in-memory caches, etc. See [Context modes](#context-modes)
 
 ### Exporting from your bundle
 
@@ -106,10 +106,10 @@ If your bundler wraps output in a namespace object (e.g. `globalThis.MyApp`), se
 
 ### `ContextPerRender: false` (default) - context reuse
 
-One V8 context is created at startup. Scripts are evaluated once and kept warm, before each render:
+One V8 context is created at startup. Scripts are evaluated once and kept warm, before each `render()` and `discover()`:
 
 1. `__ssr_reset__()` runs, which calls the built-in shim reset and your optional `reset()` export.
-2. `render()` is called on the already-warm context.
+2. `render()` or `discover()` is called on the already-warm context.
 
 **Tradeoff:** Very fast (no JS boot cost per request), but your bundle's module-level state persists across renders. You must export `reset()` to clear anything that can't be shared.
 
@@ -119,7 +119,7 @@ If a render times out or triggers `TerminateExecution`, the renderer is marked p
 
 Scripts are compiled to `UnboundScript` at startup, each render creates a new V8 context, re-runs all scripts, calls `render()`, then discards the context.
 
-**Tradeoff:** Complete isolation between requests, no shared state, no need for `reset()`. Slower per request because scripts re-execute from scratch each time.
+**Tradeoff:** Complete isolation between requests, no shared state, no need for `reset()`. Slower per request because scripts re-execute from scratch each time. V8 frees discarded contexts late, so a `Pool` replaces a renderer in the background once its heap has grown by 128 MB. A `Renderer` used without a pool can grow to V8's heap limit.
 
 ---
 
@@ -142,7 +142,7 @@ handler, err := ssr.NewHandlerWithPool(pool, ssr.Config{
 })
 ```
 
-`Acquire` blocks until a renderer is available, when a renderer is released with `Release`, a poisoned renderer is discarded and replaced asynchronously via `replenish()`. Pool capacity stays constant over time.
+`Acquire` blocks until a renderer is available, when a renderer is released with `Release`, a poisoned renderer is discarded and replaced in the background. If creating the replacement fails, `OnReplenishFail` is called and the pool keeps retrying with a growing delay, so its capacity stays constant over time.
 
 ---
 
@@ -222,7 +222,7 @@ handler, _ := ssr.NewHandler(ssr.Config{
 })
 ```
 
-`Resolve` runs all loaders concurrently. Unknown or failing loaders are skipped with a warning by default; pass `ResolveOptions{Strict: true}` when calling `Resolve` directly to get hard errors instead.
+`Resolve` runs all loaders concurrently. Unknown, failing or panicking loaders are skipped with a warning by default; pass `ResolveOptions{Strict: true}` when calling `Resolve` directly to get hard errors instead.
 
 ---
 
@@ -261,11 +261,13 @@ You can set `ExtraShims: []string{"path/to/my-shim.js"}` in `Config`/`RendererOp
 
 A `Renderer` is poisoned when:
 
-- A render or discover call times out.
-- The Go `context.Context` is cancelled mid-render (triggering `TerminateExecution`).
+- A render, discover or reset call times out.
+- The Go `context.Context` is cancelled while a script is running (triggering `TerminateExecution`). A context that is already cancelled when the call starts returns an error without poisoning.
 - The context-reuse reset script fails.
 
-A poisoned renderer will not be used again, calling `Render` or `Discover` on it will still attempt the call but the V8 isolate is in an undefined state. The `Pool` detects `IsPoisoned()` on release, discards the renderer, and spawns a replacement automatically.
+Calling `Render` or `Discover` on a poisoned renderer returns an error. The `Pool` detects `IsPoisoned()` on release, discards the renderer, and spawns a replacement automatically. A `Handler` created with `NewHandler` uses a pool of one renderer and recovers the same way.
+
+A `Renderer` is not safe for concurrent use; use a `Pool` for that.
 
 ---
 

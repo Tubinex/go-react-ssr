@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -17,6 +18,10 @@ import (
 
 //go:embed shims/*.js
 var shimFS embed.FS
+
+const maxHeapGrowth = 128 << 20
+
+var errTimeout = errors.New("timeout")
 
 type RendererOptions struct {
 	Timeout          time.Duration
@@ -51,11 +56,17 @@ type Renderer struct {
 	timeout          time.Duration
 	maxOutputBytes   int
 	contextPerRender bool
+	initialHeap      uint64
 	poisoned         bool
 	closeOnce        sync.Once
 }
 
 func (r *Renderer) IsPoisoned() bool { return r.poisoned }
+
+// V8 keeps discarded contexts until the isolate nears its heap limit of more than a gigabyte.
+func (r *Renderer) isBloated() bool {
+	return r.contextPerRender && r.iso.GetHeapStatistics().TotalHeapSize > r.initialHeap+maxHeapGrowth
+}
 
 func NewRenderer(bundlePath string, opts RendererOptions) (*Renderer, error) {
 	if opts.ContextPerRender {
@@ -68,10 +79,8 @@ func newRendererReuse(bundlePath string, opts RendererOptions) (*Renderer, error
 	logf := resolveLogger(opts.Logger)
 
 	iso := v8.NewIsolate()
-	ctx := v8.NewContext(iso)
-
-	consoleTmpl := buildConsoleTemplate(iso, logf)
-	if err := attachConsole(ctx, consoleTmpl); err != nil {
+	ctx, err := newContext(iso, buildConsoleTemplate(iso, logf))
+	if err != nil {
 		iso.Dispose()
 		return nil, err
 	}
@@ -79,6 +88,7 @@ func newRendererReuse(bundlePath string, opts RendererOptions) (*Renderer, error
 	logf("go-react-ssr: loading SSR bundle from: %s", bundlePath)
 
 	if err := runAllScripts(ctx, bundlePath, opts); err != nil {
+		ctx.Close()
 		iso.Dispose()
 		return nil, err
 	}
@@ -121,144 +131,15 @@ func newRendererFresh(bundlePath string, opts RendererOptions) (*Renderer, error
 		timeout:          opts.Timeout,
 		maxOutputBytes:   opts.MaxOutputBytes,
 		contextPerRender: true,
+		initialHeap:      iso.GetHeapStatistics().TotalHeapSize,
 	}, nil
 }
 
 func (r *Renderer) Render(ctx context.Context, url, initialData, options string) (RenderResult, error) {
-	if r.contextPerRender {
-		return r.renderFresh(ctx, url, initialData, options)
-	}
-	return r.renderReuse(ctx, url, initialData, options)
-}
-
-func (r *Renderer) renderReuse(ctx context.Context, url, initialData, options string) (RenderResult, error) {
-	if _, err := r.ctx.RunScript("if(typeof __ssr_reset__==='function')__ssr_reset__();", "reset.js"); err != nil {
-		r.poisoned = true
-		return RenderResult{}, fmt.Errorf("go-react-ssr: reset failed, renderer poisoned: %w", wrapJSErr(err, "reset"))
-	}
-	script := buildRenderScript(url, initialData, options)
-	val, err := r.runWithContext(ctx, func() (*v8.Value, error) {
-		return r.ctx.RunScript(script, "render.js")
-	})
+	raw, err := r.run(ctx, buildRenderScript(url, initialData, options), "render.js")
 	if err != nil {
 		return RenderResult{}, err
 	}
-	return r.parseAndLimit(val)
-}
-
-func (r *Renderer) renderFresh(ctx context.Context, url, initialData, options string) (RenderResult, error) {
-	script := buildRenderScript(url, initialData, options)
-	val, err := r.runWithContext(ctx, func() (*v8.Value, error) {
-		jsCtx, err := r.createFreshContext()
-		if err != nil {
-			return nil, err
-		}
-		defer jsCtx.Close()
-		return jsCtx.RunScript(script, "render.js")
-	})
-	if err != nil {
-		return RenderResult{}, err
-	}
-	return r.parseAndLimit(val)
-}
-
-func (r *Renderer) Discover(ctx context.Context, url string) (string, error) {
-	if r.contextPerRender {
-		return r.discoverFresh(ctx, url)
-	}
-	return r.discoverReuse(ctx, url)
-}
-
-func (r *Renderer) discoverReuse(ctx context.Context, url string) (string, error) {
-	urlJSON, _ := json.Marshal(url)
-	script := fmt.Sprintf(`(function(u){return discover(u);}(%s))`, urlJSON)
-	val, err := r.runWithContext(ctx, func() (*v8.Value, error) {
-		return r.ctx.RunScript(script, "discover.js")
-	})
-	if err != nil {
-		return "", err
-	}
-	return r.limitDiscover(val)
-}
-
-func (r *Renderer) discoverFresh(ctx context.Context, url string) (string, error) {
-	urlJSON, _ := json.Marshal(url)
-	script := fmt.Sprintf(`(function(u){return discover(u);}(%s))`, urlJSON)
-	val, err := r.runWithContext(ctx, func() (*v8.Value, error) {
-		jsCtx, err := r.createFreshContext()
-		if err != nil {
-			return nil, err
-		}
-		defer jsCtx.Close()
-		return jsCtx.RunScript(script, "discover.js")
-	})
-	if err != nil {
-		return "", err
-	}
-	return r.limitDiscover(val)
-}
-
-func (r *Renderer) limitDiscover(val *v8.Value) (string, error) {
-	raw := val.String()
-	if r.maxOutputBytes > 0 && len(raw) > r.maxOutputBytes {
-		return "", fmt.Errorf("go-react-ssr: discover output exceeded %d bytes", r.maxOutputBytes)
-	}
-	return raw, nil
-}
-
-func (r *Renderer) createFreshContext() (*v8.Context, error) {
-	jsCtx := v8.NewContext(r.iso)
-	if err := attachConsole(jsCtx, r.consoleTmpl); err != nil {
-		jsCtx.Close()
-		return nil, err
-	}
-	for _, s := range r.scripts {
-		if _, err := s.unbound.Run(jsCtx); err != nil {
-			jsCtx.Close()
-			return nil, wrapJSErr(err, fmt.Sprintf("go-react-ssr: failed to run %s in fresh context", s.origin))
-		}
-	}
-	return jsCtx, nil
-}
-
-func (r *Renderer) runWithContext(ctx context.Context, fn func() (*v8.Value, error)) (*v8.Value, error) {
-	stopCtx := context.AfterFunc(ctx, func() {
-		r.iso.TerminateExecution()
-	})
-	defer stopCtx()
-
-	var timer *time.Timer
-	if r.timeout > 0 {
-		timer = time.AfterFunc(r.timeout, func() {
-			r.iso.TerminateExecution()
-		})
-	}
-
-	val, err := fn()
-
-	if timer != nil && !timer.Stop() {
-		r.poisoned = true
-		return nil, fmt.Errorf("go-react-ssr: JS execution timed out after %s", r.timeout)
-	}
-
-	if err != nil {
-		if r.iso.IsExecutionTerminating() || strings.HasPrefix(err.Error(), "ExecutionTerminated") {
-			r.poisoned = true
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("go-react-ssr: JS execution cancelled: %w", ctx.Err())
-			}
-			if r.timeout > 0 {
-				return nil, fmt.Errorf("go-react-ssr: JS execution timed out after %s", r.timeout)
-			}
-			return nil, fmt.Errorf("go-react-ssr: JS execution was terminated")
-		}
-		return nil, wrapJSErr(err, "go-react-ssr: script error")
-	}
-	return val, nil
-}
-
-func (r *Renderer) parseAndLimit(val *v8.Value) (RenderResult, error) {
-	raw := val.String()
 	if r.maxOutputBytes > 0 && len(raw) > r.maxOutputBytes {
 		return RenderResult{}, fmt.Errorf("go-react-ssr: render output exceeded %d bytes", r.maxOutputBytes)
 	}
@@ -267,6 +148,90 @@ func (r *Renderer) parseAndLimit(val *v8.Value) (RenderResult, error) {
 		r.logf("go-react-ssr: render output begins with '{' but failed JSON parse; treating as raw HTML")
 	}
 	return result, nil
+}
+
+func (r *Renderer) Discover(ctx context.Context, url string) (string, error) {
+	urlJSON, _ := json.Marshal(url)
+	raw, err := r.run(ctx, fmt.Sprintf(`discover(%s)`, urlJSON), "discover.js")
+	if err != nil {
+		return "", err
+	}
+	if r.maxOutputBytes > 0 && len(raw) > r.maxOutputBytes {
+		return "", fmt.Errorf("go-react-ssr: discover output exceeded %d bytes", r.maxOutputBytes)
+	}
+	return raw, nil
+}
+
+func (r *Renderer) run(ctx context.Context, script, origin string) (string, error) {
+	if r.poisoned {
+		return "", errors.New("go-react-ssr: renderer is poisoned")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("go-react-ssr: JS execution cancelled: %w", err)
+	}
+
+	jsCtx := r.ctx
+	if r.contextPerRender {
+		var err error
+		if jsCtx, err = newContext(r.iso, r.consoleTmpl); err != nil {
+			return "", err
+		}
+		defer jsCtx.Close()
+	}
+
+	var raw string
+	err := r.guard(ctx, func() error {
+		if err := r.prepare(jsCtx); err != nil {
+			return err
+		}
+		val, err := jsCtx.RunScript(script, origin)
+		if err != nil {
+			return wrapJSErr(err, "go-react-ssr: script error")
+		}
+		defer val.Release()
+		raw = val.String()
+		return nil
+	})
+	return raw, err
+}
+
+func (r *Renderer) prepare(jsCtx *v8.Context) error {
+	if r.contextPerRender {
+		return runCompiled(jsCtx, r.scripts)
+	}
+	if err := exec(jsCtx, "__ssr_reset__()", "reset.js"); err != nil {
+		r.poisoned = true
+		return wrapJSErr(err, "go-react-ssr: reset failed, renderer poisoned")
+	}
+	return nil
+}
+
+// V8 keeps a termination pending when no script is running and applies it to the next one, so a
+// renderer that was terminated is always poisoned, even if the script finished first.
+func (r *Renderer) guard(ctx context.Context, fn func() error) error {
+	runCtx := ctx
+	if r.timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeoutCause(ctx, r.timeout, errTimeout)
+		defer cancel()
+	}
+
+	terminated := make(chan struct{})
+	stop := context.AfterFunc(runCtx, func() {
+		r.iso.TerminateExecution()
+		close(terminated)
+	})
+
+	err := fn()
+	if stop() {
+		return err
+	}
+	<-terminated
+	r.poisoned = true
+	if context.Cause(runCtx) == errTimeout {
+		return fmt.Errorf("go-react-ssr: JS execution timed out after %s", r.timeout)
+	}
+	return fmt.Errorf("go-react-ssr: JS execution cancelled: %w", ctx.Err())
 }
 
 func (r *Renderer) Close() {
@@ -291,6 +256,12 @@ func buildConsoleTemplate(iso *v8.Isolate, logf func(string, ...any)) *v8.Object
 	tmpl := v8.NewObjectTemplate(iso)
 	makeLogger := func(level string) *v8.FunctionTemplate {
 		return v8.NewFunctionTemplate(iso, func(info *v8.FunctionCallbackInfo) *v8.Value {
+			defer info.Release()
+			defer func() {
+				if rc := recover(); rc != nil {
+					log.Printf("go-react-ssr: logger panicked: %v", rc)
+				}
+			}()
 			args := info.Args()
 			parts := make([]string, len(args))
 			for i, a := range args {
@@ -307,13 +278,40 @@ func buildConsoleTemplate(iso *v8.Isolate, logf func(string, ...any)) *v8.Object
 	return tmpl
 }
 
-func attachConsole(ctx *v8.Context, tmpl *v8.ObjectTemplate) error {
-	obj, err := tmpl.NewInstance(ctx)
+func newContext(iso *v8.Isolate, consoleTmpl *v8.ObjectTemplate) (*v8.Context, error) {
+	ctx := v8.NewContext(iso)
+	console, err := consoleTmpl.NewInstance(ctx)
 	if err != nil {
-		return fmt.Errorf("go-react-ssr: failed to create console instance: %w", err)
+		ctx.Close()
+		return nil, fmt.Errorf("go-react-ssr: failed to create console instance: %w", err)
 	}
-	if err := ctx.Global().Set("console", obj); err != nil {
-		return fmt.Errorf("go-react-ssr: failed to set global console: %w", err)
+	global := ctx.Global()
+	err = global.Set("console", console)
+	global.Release()
+	console.Release()
+	if err != nil {
+		ctx.Close()
+		return nil, fmt.Errorf("go-react-ssr: failed to set global console: %w", err)
+	}
+	return ctx, nil
+}
+
+func exec(ctx *v8.Context, src, origin string) error {
+	val, err := ctx.RunScript(src, origin)
+	if err != nil {
+		return err
+	}
+	val.Release()
+	return nil
+}
+
+func runCompiled(ctx *v8.Context, scripts []compiledScript) error {
+	for _, s := range scripts {
+		val, err := s.unbound.Run(ctx)
+		if err != nil {
+			return wrapJSErr(err, fmt.Sprintf("go-react-ssr: failed to run %s", s.origin))
+		}
+		val.Release()
 	}
 	return nil
 }
@@ -323,7 +321,7 @@ func runAllScripts(ctx *v8.Context, bundlePath string, opts RendererOptions) err
 	if err != nil {
 		return fmt.Errorf("go-react-ssr: failed to read shim_runtime.js: %w", err)
 	}
-	if _, err := ctx.RunScript(string(runtimeShim), "shim_runtime.js"); err != nil {
+	if err := exec(ctx, string(runtimeShim), "shim_runtime.js"); err != nil {
 		return wrapJSErr(err, "go-react-ssr: failed to install SSR shims")
 	}
 
@@ -332,7 +330,7 @@ func runAllScripts(ctx *v8.Context, bundlePath string, opts RendererOptions) err
 		if err != nil {
 			return fmt.Errorf("go-react-ssr: failed to read extra shim %s: %w", shimPath, err)
 		}
-		if _, err := ctx.RunScript(string(shimSrc), shimPath); err != nil {
+		if err := exec(ctx, string(shimSrc), shimPath); err != nil {
 			return wrapJSErr(err, fmt.Sprintf("go-react-ssr: failed to run extra shim %s", shimPath))
 		}
 	}
@@ -341,14 +339,14 @@ func runAllScripts(ctx *v8.Context, bundlePath string, opts RendererOptions) err
 	if err != nil {
 		return fmt.Errorf("go-react-ssr: failed to read SSR bundle: %w", err)
 	}
-	if _, err := ctx.RunScript(string(src), "bundle.js"); err != nil {
+	if err := exec(ctx, string(src), "bundle.js"); err != nil {
 		return wrapJSErr(err, "go-react-ssr: failed to compile SSR bundle")
 	}
 
 	if opts.BundleGlobal != "" {
 		exportName, _ := json.Marshal(opts.BundleGlobal)
 		snippet := fmt.Sprintf("globalThis.__SSR_EXPORT__ = %s;", exportName)
-		if _, err := ctx.RunScript(snippet, "ssr_export_hint.js"); err != nil {
+		if err := exec(ctx, snippet, "ssr_export_hint.js"); err != nil {
 			return wrapJSErr(err, "go-react-ssr: failed to set __SSR_EXPORT__")
 		}
 	}
@@ -357,7 +355,7 @@ func runAllScripts(ctx *v8.Context, bundlePath string, opts RendererOptions) err
 	if err != nil {
 		return fmt.Errorf("go-react-ssr: failed to read wire_export.js: %w", err)
 	}
-	if _, err := ctx.RunScript(string(wire), "wire_export.js"); err != nil {
+	if err := exec(ctx, string(wire), "wire_export.js"); err != nil {
 		return wrapJSErr(err, "go-react-ssr: failed to wire exports")
 	}
 	return nil
@@ -430,19 +428,12 @@ func compile(iso *v8.Isolate, src, origin string) (compiledScript, error) {
 }
 
 func verifyBundle(iso *v8.Isolate, consoleTmpl *v8.ObjectTemplate, scripts []compiledScript) error {
-	ctx := v8.NewContext(iso)
-	defer ctx.Close()
-
-	if err := attachConsole(ctx, consoleTmpl); err != nil {
+	ctx, err := newContext(iso, consoleTmpl)
+	if err != nil {
 		return err
 	}
-
-	for _, s := range scripts {
-		if _, err := s.unbound.Run(ctx); err != nil {
-			return wrapJSErr(err, fmt.Sprintf("go-react-ssr: bundle verification failed at %s", s.origin))
-		}
-	}
-	return nil
+	defer ctx.Close()
+	return runCompiled(ctx, scripts)
 }
 
 func buildRenderScript(url, initialData, options string) string {
