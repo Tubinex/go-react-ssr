@@ -53,9 +53,9 @@ func (reg *Registry) Unregister(key string) {
 }
 
 type ResolveOptions struct {
-	Strict bool
+	Strict    bool
 	OnUnknown func(key string)
-	OnError func(key string, err error)
+	OnError   func(key string, err error)
 }
 
 type ResolveResult struct {
@@ -107,7 +107,7 @@ func (reg *Registry) Resolve(ctx context.Context, specs []Spec, opts *ResolveOpt
 				}
 			}
 
-			val, err := fn(ctx, s.Params)
+			val, err := callLoader(ctx, fn, s.Params)
 			if err != nil {
 				if strict {
 					once.Do(func() {
@@ -138,4 +138,13 @@ func (reg *Registry) Resolve(ctx context.Context, specs []Spec, opts *ResolveOpt
 		return nil, firstErr
 	}
 	return res, nil
+}
+
+func callLoader(ctx context.Context, fn LoaderFunc, params map[string]any) (val any, err error) {
+	defer func() {
+		if rc := recover(); rc != nil {
+			err = fmt.Errorf("panic: %v", rc)
+		}
+	}()
+	return fn(ctx, params)
 }

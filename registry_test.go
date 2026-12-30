@@ -181,3 +181,21 @@ func TestRegistryUnregisterNoOp(t *testing.T) {
 	reg := NewRegistry()
 	reg.Unregister("nonexistent")
 }
+
+func TestResolveRecoversLoaderPanic(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register("bad", func(context.Context, map[string]any) (any, error) { panic("boom") })
+	reg.Register("good", func(context.Context, map[string]any) (any, error) { return 1, nil })
+	specs := []Spec{{Key: "bad"}, {Key: "good"}}
+
+	res, err := reg.Resolve(context.Background(), specs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Data["good"] != 1 || len(res.Warnings) != 1 {
+		t.Errorf("result = %+v", res)
+	}
+	if _, err := reg.Resolve(context.Background(), specs, &ResolveOptions{Strict: true}); err == nil {
+		t.Error("strict: expected an error")
+	}
+}
