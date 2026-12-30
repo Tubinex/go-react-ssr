@@ -350,3 +350,9 @@ JavaScript `console.log/warn/error` calls are forwarded to the Go logger with th
 - **No async rendering.** V8go executes JavaScript synchronously. React's streaming/suspense APIs that defer rendering via async boundaries will not work as expected. Your `render()` function must return a result synchronously.
 - **No Node.js built-ins.** The shim layer is browser-compatible only. `require`, `__dirname`, `Buffer`, Node streams, etc. are not available unless you shim them via `ExtraShims`.
 - **Document stub is minimal.** `querySelector` only handles simple selectors (`#id`, `.class`, `tagname`). Complex CSS selectors are not supported and return `null`.
+
+---
+
+## License
+
+[MIT](LICENSE)
